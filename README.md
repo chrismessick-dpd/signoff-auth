@@ -21,6 +21,7 @@ answer.
 | `/refresh` | `{refresh_token}` | the same, a new pair (the old refresh token stops working) |
 | `/revoke` | `{access_token}` | `{revoked: true}`, also when GitHub no longer knows the token |
 | `/invitations` | `{access_token}` | `{login, invitations: [{id, repo, created_at}], partial}` |
+| `/projects` | `{access_token, name}` | 201 `{login, project: {name, slug, repo, createdAt, createdBy}, invited, notInvited}` |
 
 `/invitations` (2026-11-12): a Sign in with GitHub token can accept an invitation to a private repo by
 its id, but GitHub leaves it out of that token's own list until it's accepted. So the Worker checks the token
@@ -32,6 +33,29 @@ token. It stays under Cloudflare's 50 outgoing requests per request (free plan) 
 when it had to stop early. Newest repos go first, so past about 40 private repos the oldest (the data
 repos) are the ones left out; an organization (planned) makes this moot for FTEs. Without the three settings below it answers 501 and the other routes work as
 before. 401 means GitHub refused the caller's token.
+
+`/projects` (2026-12-14, Chris): creates a **Loom project**, a private repo `loom-project-<slug>` under
+`INVITE_OWNER` (the design is Loom's `docs/projects.md`). A person's own sign-in can't create a repo in
+someone else's account, so the Worker does it as the app (its full installation token; the app has Repository
+creation and Administration, write). In order:
+1. The caller's token is checked as for `/invitations`.
+2. The caller must be a live user in one of the `PROJECT_ROSTERS` files (any role), or the owner; otherwise
+   403 `not_on_roster`. Anyone can complete Sign in with GitHub, so this keeps strangers from making repos.
+3. A project of that slug that exists already is 409 `exists`, and nobody is added to it: naming a project
+   is never a way in.
+4. Someone who isn't an FTE may have created at most `PROJECT_LIMIT` projects (counted by the repo
+   description, "Loom project, created by @login"); past it, 429 `limit`.
+5. The repo is created private, then `project.json` (`{schema, name, slug, createdAt, createdBy}`) is its
+   first commit. If that write fails, the empty repo is deleted again and the answer is 502.
+6. The caller and every FTE in the rosters (not the owner) are invited (push access; `permission` is sent
+   only for an organization's repos). If the caller's own invitation fails, or anything goes wrong after the
+   repo is made, the repo is deleted again (502), so no project is left that nobody can reach. An FTE's failed
+   invitation is only listed in `notInvited`. Inviting as the app hasn't been tried live yet.
+
+The answer is 201 `{login, project: {name, slug, repo, createdAt, createdBy}, invited, notInvited}`. Names
+are 1 to 80 characters with a letter or digit; the slug is lowercase letters, digits, and hyphens, at most
+60. Tried live on 2026-12-14 outside the Worker: the installation token created and deleted a throwaway
+repo on the personal account.
 
 Errors are `{error, error_description}`:
 - 400: bad input, or GitHub refused the request (for example `bad_verification_code` or `bad_refresh_token`).
@@ -56,6 +80,8 @@ Set these under Cloudflare → Workers & Pages → `signoff-auth` → Settings �
 | `GITHUB_APP_ID` | Text | the app's **App ID** (a number, on the app's General page; not the client id) |
 | `GITHUB_APP_PRIVATE_KEY` | **Secret** | the app's private key: the whole `.pem` file, BEGIN and END lines included |
 | `INVITE_OWNER` | Text | `chrismessick-dpd` (the account the app is installed on) |
+| `PROJECT_ROSTERS` | Text | optional, for `/projects`: roster files under the owner, default `ee_design_review_data/users.json loom_data/users.json` |
+| `PROJECT_LIMIT` | Text | optional, for `/projects`: projects one non-FTE may create, default `10` |
 
 Production: `ALLOWED_ORIGINS` = `https://chrismessick-dpd.github.io`, and `ALLOWED_REDIRECTS` =
 `https://chrismessick-dpd.github.io/signoff/auth.html`.
@@ -92,9 +118,12 @@ node test.js
 
 The tests use Node 18 or later and need no packages. They check the three routes, the origin and
 input checks, GitHub errors and outages, and that the secret never comes back in an answer. The
-`/invitations` tests make a throwaway RSA key at run time and check the JWT's signature with it.
+`/invitations` tests make a throwaway RSA key at run time and check the JWT's signature with it. The
+`/projects` tests run against a fake GitHub: rosters, the limit, an existing project, a failed first commit
+(the repo is taken away), and an organization owner.
 
 ## What it never does
 
 It stores nothing, logs no request or token, has no other route, and makes no other GitHub call.
-Review data never passes through it.
+Review data never passes through it. The only repos it creates are `loom-project-*`, and the only file it
+writes is a new project's `project.json`.

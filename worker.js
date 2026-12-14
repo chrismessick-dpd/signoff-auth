@@ -1,13 +1,16 @@
 // signoff-auth: the token exchange behind the Signoff suite's "Sign in with GitHub".
 //
 // GitHub's token endpoint needs the GitHub App's client secret and has no CORS, so the suite's static
-// pages can't finish a sign-in on their own. This Worker holds the secret and does four things only:
+// pages can't finish a sign-in on their own. This Worker holds the secret and does five things only:
 //
 //   POST /exchange  {code, code_verifier, redirect_uri}  one-time code → access and refresh tokens
 //   POST /refresh   {refresh_token}                       a new token pair (the old refresh token dies)
 //   POST /revoke    {access_token}                        sign out: GitHub forgets the authorization
 //   POST /invitations {access_token}                      the caller's pending invitations on INVITE_OWNER's
 //                                                         private repos, which a sign-in token can't list
+//   POST /projects {access_token, name}                   a new Loom project: creates INVITE_OWNER's private
+//                                                         loom-project-<slug> as the app, for someone on a
+//                                                         roster, and invites them and the FTEs
 //
 // It is not a proxy: no other route, no other GitHub call. It stores nothing and logs nothing.
 //
@@ -19,7 +22,10 @@
 //                         "https://chrismessick-dpd.github.io/signoff/auth.html"
 //   GITHUB_APP_ID         /invitations only: the app's numeric App ID (not the client id)
 //   GITHUB_APP_PRIVATE_KEY  /invitations only: the app's private key, the whole .pem (type: Secret)
-//   INVITE_OWNER          /invitations only: the account whose repos are looked through, e.g. "chrismessick-dpd"
+//   INVITE_OWNER          /invitations and /projects: the account whose repos are looked through, e.g. "chrismessick-dpd"
+//   PROJECT_ROSTERS       /projects, optional: roster files under INVITE_OWNER that say who may create a project
+//                         (default "ee_design_review_data/users.json loom_data/users.json"); FTEs there are invited
+//   PROJECT_LIMIT         /projects, optional: how many projects one person who isn't an FTE may create (default 10)
 
 const GITHUB_TOKEN_URL = 'https://github.com/login/oauth/access_token';
 const GITHUB_API = 'https://api.github.com';
@@ -190,9 +196,44 @@ export async function appJwt(env, nowSec) {
   return head + '.' + body + '.' + b64url(sig);
 }
 
-// An installation token lasts an hour; keep it while this isolate lives (never stored anywhere else).
-let installCache = null;
-export function _forgetInstallation() { installCache = null; }
+// An installation token lasts an hour; keep it while this isolate lives (never stored anywhere else),
+// one per owner, app, and set of permissions asked for.
+let installCache = {};
+export function _forgetInstallation() { installCache = {}; }
+
+// An installation token on the owner. perms: the permissions to narrow it to, or null for all the app
+// has. Also says whether the owner is a user or an organization (where repos are created differs).
+async function installation(env, call, perms) {
+  const owner = String(env.INVITE_OWNER).toLowerCase();
+  const key = owner + ':' + env.GITHUB_APP_ID + ':' + JSON.stringify(perms || null);
+  const hit = installCache[key];
+  if (hit && hit.expires - Date.now() >= 5 * 60000) return hit;
+  const jwt = 'Bearer ' + await appJwt(env);
+  let kind = 'user';
+  let inst = await call('/users/' + encodeURIComponent(owner) + '/installation', jwt);
+  if (inst.status === 404) { kind = 'org'; inst = await call('/orgs/' + encodeURIComponent(owner) + '/installation', jwt); }
+  if (!inst.ok) { const e = new Error('The app isn’t installed on ' + owner + ' (GitHub answered ' + inst.status + ').'); e.gh = true; throw e; }
+  const id = (await inst.json()).id;
+  const tok = await call('/app/installations/' + id + '/access_tokens', jwt, perms
+    ? { method: 'POST', body: JSON.stringify({ permissions: perms }) } : { method: 'POST' });
+  if (!tok.ok) { const e = new Error('GitHub refused an installation token (' + tok.status + ').'); e.gh = true; throw e; }
+  const t = await tok.json();
+  installCache[key] = { token: t.token, kind, expires: Date.parse(t.expires_at) || Date.now() + 3600000 };
+  return installCache[key];
+}
+
+// Who a Signoff sign-in belongs to, checked with the app's client id and secret (a token from another
+// app, or a pasted personal token, is refused). Returns the lowercased login, or a Response to send.
+async function whoIs(env, call, accessToken, origin) {
+  const me = await call('/applications/' + encodeURIComponent(env.GITHUB_CLIENT_ID) + '/token',
+    'Basic ' + btoa(env.GITHUB_CLIENT_ID + ':' + env.GITHUB_CLIENT_SECRET),
+    { method: 'POST', body: JSON.stringify({ access_token: accessToken }) });
+  if (me.status === 404 || me.status === 422) return fail(401, 'bad_token', 'That isn’t a live Signoff sign-in.', origin);
+  if (!me.ok) return fail(502, 'github_error', 'GitHub answered ' + me.status + '.', origin);
+  const login = String(((await me.json()).user || {}).login || '').toLowerCase();
+  if (!login) return fail(502, 'github_error', 'GitHub didn’t say who you are.', origin);
+  return login;
+}
 
 function ghHeaders(auth) {
   return {
@@ -215,31 +256,11 @@ async function invitations(env, accessToken, origin, fetchImpl) {
   try {
     // 1. Who is asking, and that the token is this app's (a pasted token lists its own invitations):
     // GitHub's "check a token", with the app's client id and secret. Only their invitations come back.
-    const me = await call('/applications/' + encodeURIComponent(env.GITHUB_CLIENT_ID) + '/token',
-      'Basic ' + btoa(env.GITHUB_CLIENT_ID + ':' + env.GITHUB_CLIENT_SECRET),
-      { method: 'POST', body: JSON.stringify({ access_token: accessToken }) });
-    if (me.status === 404 || me.status === 422) return fail(401, 'bad_token', 'That isn’t a live Signoff sign-in.', origin);
-    if (!me.ok) return fail(502, 'github_error', 'GitHub answered ' + me.status + '.', origin);
-    const login = String(((await me.json()).user || {}).login || '').toLowerCase();
-    if (!login) return fail(502, 'github_error', 'GitHub didn’t say who you are.', origin);
+    const login = await whoIs(env, call, accessToken, origin);
+    if (typeof login !== 'string') return login;
 
     // 2. The app's installation on the owner, and a read-only token for it.
-    const key = owner + ':' + env.GITHUB_APP_ID;
-    if (!installCache || installCache.key !== key || installCache.expires - Date.now() < 5 * 60000) {
-      const jwt = 'Bearer ' + await appJwt(env);
-      let inst = await call('/users/' + encodeURIComponent(owner) + '/installation', jwt);
-      if (inst.status === 404) inst = await call('/orgs/' + encodeURIComponent(owner) + '/installation', jwt);
-      if (!inst.ok) return fail(502, 'github_error', 'The app isn’t installed on ' + owner + ' (GitHub answered ' + inst.status + ').', origin);
-      const id = (await inst.json()).id;
-      const tok = await call('/app/installations/' + id + '/access_tokens', jwt, {
-        method: 'POST',
-        body: JSON.stringify({ permissions: { administration: 'read', metadata: 'read' } }),
-      });
-      if (!tok.ok) return fail(502, 'github_error', 'GitHub refused an installation token (' + tok.status + ').', origin);
-      const t = await tok.json();
-      installCache = { key, token: t.token, expires: Date.parse(t.expires_at) || Date.now() + 3600000 };
-    }
-    const inst = 'Bearer ' + installCache.token;
+    const inst = 'Bearer ' + (await installation(env, call, { administration: 'read', metadata: 'read' })).token;
 
     // 3. The private repos (public ones the person's own token already lists), newest first.
     let repos = [], partial = false;
@@ -273,6 +294,144 @@ async function invitations(env, accessToken, origin, fetchImpl) {
     return reply(200, { login, invitations: out, partial }, origin);
   } catch (e) {
     if (e && e.budget) return fail(502, 'github_error', 'Too many repositories to check at once.', origin);
+    if (e && e.gh) return fail(502, 'github_error', e.message, origin);
+    return fail(502, 'github_unreachable', 'Could not reach GitHub. Try again.', origin);
+  }
+}
+
+// ── /projects ─────────────────────────────────────────────────────────────────────────────────────
+// Loom's customer projects (loom/docs/projects.md): one private repo per project, loom-project-<slug>,
+// under INVITE_OWNER. A person's own sign-in can't create a repo there, so the Worker does it as the app,
+// for someone already on one of the suite's rosters (PROJECT_ROSTERS), and invites them and the FTEs.
+// It never adds anyone to a project that exists already: naming one isn't a way in.
+
+const PROJECT_PREFIX = 'loom-project-';
+const DEFAULT_ROSTERS = 'ee_design_review_data/users.json loom_data/users.json';
+const DEFAULT_LIMIT = 10;   // projects one person who isn't an FTE may create
+
+export function projectSlug(name) {
+  return String(name || '').normalize('NFKD').replace(/[̀-ͯ]/g, '').toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60).replace(/-+$/, '');
+}
+function cleanName(v) {
+  if (typeof v !== 'string') return null;
+  const s = v.replace(/\s+/g, ' ').trim();
+  return s && s.length <= 80 && !/[\u0000-\u001f\u007f]/.test(s) && projectSlug(s) ? s : null;
+}
+function b64Utf8(text) {
+  const bytes = new TextEncoder().encode(text);
+  let s = '';
+  for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+  return btoa(s);
+}
+// A created-by mark in the repo's description, so counting a person's projects is one repo listing.
+const madeBy = (login) => 'Loom project, created by @' + login;
+
+async function createProject(env, accessToken, rawName, origin, fetchImpl) {
+  let calls = 0;
+  async function call(url, auth, init, accept) {
+    if (calls >= MAX_CALLS) { const e = new Error('budget'); e.budget = true; throw e; }
+    calls++;
+    const headers = ghHeaders(auth);
+    if (accept) headers.Accept = accept;
+    return fetchImpl(GITHUB_API + url, Object.assign({}, init || {}, { headers }));
+  }
+  const name = cleanName(rawName);
+  if (!name) return fail(400, 'bad_request', 'A project name of 1 to 80 characters, with a letter or digit, is required.', origin);
+  const owner = String(env.INVITE_OWNER).toLowerCase();
+  const slug = projectSlug(name), repo = PROJECT_PREFIX + slug, full = owner + '/' + repo;
+  // Once the repo exists, anything that stops short of the caller's own invitation takes it away again
+  // (outside the call budget): a project nobody can reach would answer every retry with "exists".
+  let made = null;
+  const undo = async () => {
+    if (!made) return;
+    try { await fetchImpl(GITHUB_API + '/repos/' + full, { method: 'DELETE', headers: ghHeaders(made) }); } catch (e) { /* best effort */ }
+  };
+  try {
+    const login = await whoIs(env, call, accessToken, origin);
+    if (typeof login !== 'string') return login;
+    // All the app has: creating a repo, writing its first file, and inviting people.
+    const inst = await installation(env, call, null), auth = 'Bearer ' + inst.token;
+
+    // 1. Only someone on a roster may create a project; FTEs come from the same files.
+    const ftes = new Set();
+    let known = login === owner, fte = login === owner;
+    for (const path of list(env.PROJECT_ROSTERS || DEFAULT_ROSTERS)) {
+      const [r, ...rest] = path.split('/');
+      const res = await call('/repos/' + owner + '/' + r + '/contents/' + rest.join('/'), auth, null, 'application/vnd.github.raw+json');
+      if (res.status === 404) continue;
+      if (!res.ok) return fail(502, 'github_error', 'GitHub answered ' + res.status + ' reading ' + r + '.', origin);
+      let roster = null;
+      try { roster = JSON.parse(await res.text()); } catch (e) { roster = null; }
+      Object.entries((roster && roster.users) || {}).forEach(([k, u]) => {
+        if (!u || u.deleted) return;
+        const who = String(u.login || k).toLowerCase();
+        if (who === login) known = true;
+        if (u.role === 'fte') { ftes.add(who); if (who === login) fte = true; }
+      });
+    }
+    if (!known) return fail(403, 'not_on_roster', 'Ask someone at Dovetail to add you in People & access before you create a project.', origin);
+
+    // 2. A project that exists already is a conflict, never a way in.
+    const there = await call('/repos/' + full, auth);
+    if (there.ok) return fail(409, 'exists', 'There is already a project named like that.', origin);
+    if (there.status !== 404) return fail(502, 'github_error', 'GitHub answered ' + there.status + '.', origin);
+
+    // 3. A limit on how many one person makes (FTEs have none).
+    if (!fte) {
+      let mine = 0;
+      for (let page = 1; page <= 10; page++) {
+        const r = await call('/installation/repositories?per_page=100&page=' + page, auth);
+        if (!r.ok) return fail(502, 'github_error', 'GitHub answered ' + r.status + ' listing repositories.', origin);
+        const got = (await r.json()).repositories || [];
+        mine += got.filter((x) => String(x.name).startsWith(PROJECT_PREFIX) && String(x.description || '') === madeBy(login)).length;
+        if (got.length < 100) break;
+      }
+      const limit = Number(env.PROJECT_LIMIT) > 0 ? Number(env.PROJECT_LIMIT) : DEFAULT_LIMIT;
+      if (mine >= limit) return fail(429, 'limit', 'You have created ' + mine + ' projects, the most allowed. Ask someone at Dovetail.', origin);
+    }
+
+    // 4. The repo, private, with project.json as its first commit.
+    const create = await call(inst.kind === 'org' ? '/orgs/' + owner + '/repos' : '/user/repos', auth, {
+      method: 'POST',
+      body: JSON.stringify({ name: repo, private: true, description: madeBy(login), has_issues: false, has_wiki: false, has_projects: false, auto_init: false }),
+    });
+    if (create.status === 422) return fail(409, 'exists', 'There is already a project named like that.', origin);
+    if (create.status !== 201) return fail(502, 'github_error', 'GitHub answered ' + create.status + ' creating the repository.', origin);
+    made = auth;
+    const createdAt = new Date().toISOString();
+    const doc = { schema: 1, name, slug, createdAt, createdBy: login };
+    const put = await call('/repos/' + full + '/contents/project.json', auth, {
+      method: 'PUT',
+      body: JSON.stringify({ message: 'Loom: new project', content: b64Utf8(JSON.stringify(doc, null, 2) + '\n') }),
+    });
+    if (put.status !== 201) {
+      await undo();
+      return fail(502, 'github_error', 'GitHub answered ' + put.status + ' writing project.json; nothing was kept.', origin);
+    }
+
+    // 5. Invitations: the person who asked, and every FTE (the owner already has it). The caller's must
+    // go through; an FTE's that fails is only reported. `permission` is for organization repos only.
+    const invite = (who) => call('/repos/' + full + '/collaborators/' + encodeURIComponent(who), auth,
+      { method: 'PUT', body: JSON.stringify(inst.kind === 'org' ? { permission: 'push' } : {}) });
+    const ok = (r) => r.status === 201 || r.status === 204;
+    const invited = [], notInvited = [];
+    if (login !== owner) {
+      if (!ok(await invite(login))) {
+        await undo();
+        return fail(502, 'github_error', 'GitHub wouldn’t invite you to the new project, so it was taken away again.', origin);
+      }
+      invited.push(login);
+    }
+    made = null;   // from here the project stands
+    for (const who of [...ftes].filter((x) => x !== login && x !== owner)) {
+      try { (ok(await invite(who)) ? invited : notInvited).push(who); } catch (e) { notInvited.push(who); }
+    }
+    return reply(201, { login, project: { name, slug, repo: full, createdAt, createdBy: login }, invited, notInvited }, origin);
+  } catch (e) {
+    await undo();
+    if (e && e.budget) return fail(502, 'github_error', 'Too many calls to GitHub at once.', origin);
+    if (e && e.gh) return fail(502, 'github_error', e.message, origin);
     return fail(502, 'github_unreachable', 'Could not reach GitHub. Try again.', origin);
   }
 }
@@ -290,7 +449,7 @@ export async function handle(request, env, fetchImpl) {
   if (!allowed) return fail(403, 'origin_not_allowed', 'This origin may not use signoff-auth.', null);
 
   const route = url.pathname.replace(/\/+$/, '');
-  if (!['/exchange', '/refresh', '/revoke', '/invitations'].includes(route)) return fail(404, 'not_found', 'No such route.', origin);
+  if (!['/exchange', '/refresh', '/revoke', '/invitations', '/projects'].includes(route)) return fail(404, 'not_found', 'No such route.', origin);
   if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: corsHeaders(origin) });
   if (request.method !== 'POST') return fail(405, 'method_not_allowed', 'Use POST.', origin);
 
@@ -313,11 +472,11 @@ export async function handle(request, env, fetchImpl) {
   }
   const token = field(data, 'access_token');
   if (!token) return fail(400, 'bad_request', 'access_token is required.', origin);
-  if (route === '/invitations') {
+  if (route === '/invitations' || route === '/projects') {
     if (!env.GITHUB_APP_ID || !env.GITHUB_APP_PRIVATE_KEY || !env.INVITE_OWNER) {
-      return fail(501, 'not_configured', 'This Worker doesn’t look up invitations (no app id, private key, or owner).', origin);
+      return fail(501, 'not_configured', 'This Worker doesn’t act as the app (no app id, private key, or owner).', origin);
     }
-    return invitations(env, token, origin, fetchImpl);
+    return route === '/projects' ? createProject(env, token, data.name, origin, fetchImpl) : invitations(env, token, origin, fetchImpl);
   }
   return revoke(env, token, origin, fetchImpl);
 }

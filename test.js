@@ -238,6 +238,180 @@ test('invitations: not configured is a 501, and the other routes still work', as
   assert.equal((await handle(req('/refresh', { refresh_token: 'ghr_old' }), ENV, github(json(200, TOKENS)))).status, 200);
 });
 
+// ── /projects ──
+import { projectSlug } from './worker.js';
+
+const ROSTERS = {
+  ee_design_review_data: { users: { acme: { role: 'fte' }, ann: { role: 'fte' }, bob: { role: 'contractor' }, old: { role: 'fte', deleted: true } } },
+  loom_data: { users: { cat: { login: 'Cat', role: 'client' } } },
+};
+// A fake GitHub for /projects. opts: org (the owner is an organization), exists (repo names already
+// there), repos (the installation's repositories), putStatus, createStatus.
+function projectGithub(opts = {}) {
+  const made = new Set(opts.exists || []);
+  return github((url, init) => {
+    const p = url.replace('https://api.github.com', '');
+    const auth = init.headers.Authorization, m = init.method || 'GET';
+    if (p === '/applications/Iv1.testclient/token') {
+      const t = JSON.parse(init.body).access_token;
+      const who = { ghu_bob: 'Bob', ghu_ann: 'ann', ghu_eve: 'eve', ghu_acme: 'acme', ghu_cat: 'cat' }[t];
+      return who ? json(200, { user: { login: who } }) : json(404, {});
+    }
+    if (p === '/users/acme/installation') return opts.org ? json(404, {}) : json(200, { id: 77 });
+    if (p === '/orgs/acme/installation') return json(200, { id: 78 });
+    if (/^\/app\/installations\/7[78]\/access_tokens$/.test(p)) return json(201, { token: 'ghs_all', expires_at: new Date(Date.now() + 3600e3).toISOString() });
+    if (auth !== 'Bearer ghs_all') return json(401, {});
+    const roster = p.match(/^\/repos\/acme\/(\w+)\/contents\/users\.json$/);
+    if (roster) return ROSTERS[roster[1]] ? new Response(JSON.stringify(ROSTERS[roster[1]]), { status: 200 }) : json(404, {});
+    if (p.startsWith('/installation/repositories')) return json(200, { repositories: opts.repos || [] });
+    if ((p === '/user/repos' || p === '/orgs/acme/repos') && m === 'POST') {
+      if (opts.createStatus) return json(opts.createStatus, {});
+      const name = JSON.parse(init.body).name;
+      made.add(name);
+      return json(201, { full_name: 'acme/' + name });
+    }
+    const repo = p.match(/^\/repos\/acme\/([\w.-]+)$/);
+    if (repo && m === 'GET') return made.has(repo[1]) ? json(200, { full_name: 'acme/' + repo[1] }) : json(404, {});
+    if (repo && m === 'DELETE') { made.delete(repo[1]); return new Response(null, { status: 204 }); }
+    if (/\/contents\/project\.json$/.test(p) && m === 'PUT') return json(opts.putStatus || 201, {});
+    const collab = p.match(/\/collaborators\/(\w+)$/);
+    if (collab && m === 'PUT') return new Response(null, { status: (opts.collab || {})[collab[1]] || 201 });
+    return json(404, {});
+  });
+}
+const proj = (token, name) => req('/projects', { access_token: token, name });
+const posted = (gh, re, method) => gh.calls.filter((c) => re.test(c.url) && (c.init.method || 'GET') === method);
+
+test('projects: a slug from any name', () => {
+  assert.equal(projectSlug('  Pump & Valve — Rev B!! '), 'pump-valve-rev-b');
+  assert.equal(projectSlug('Café Déjà Vu'), 'cafe-deja-vu');
+  assert.equal(projectSlug('!!!'), '');
+  assert.ok(projectSlug('x'.repeat(200)).length <= 60);
+});
+
+test('projects: a contractor on a roster creates one; it is private, starts with project.json, and invites them and the FTEs', async () => {
+  _forgetInstallation();
+  const gh = projectGithub();
+  const res = await handle(proj('ghu_bob', 'Pump Cart'), IENV, gh);
+  assert.equal(res.status, 201);
+  const out = await res.json();
+  assert.deepEqual(out.project.repo, 'acme/loom-project-pump-cart');
+  assert.equal(out.project.name, 'Pump Cart');
+  assert.deepEqual(out.invited.sort(), ['ann', 'bob']);   // not the owner, not a deleted FTE
+  const create = posted(gh, /\/user\/repos$/, 'POST')[0];
+  const body = JSON.parse(create.init.body);
+  assert.equal(body.private, true);
+  assert.equal(body.name, 'loom-project-pump-cart');
+  assert.equal(body.description, 'Loom project, created by @bob');
+  const put = posted(gh, /project\.json$/, 'PUT')[0];
+  const doc = JSON.parse(Buffer.from(JSON.parse(put.init.body).content, 'base64').toString('utf8'));
+  assert.deepEqual([doc.schema, doc.name, doc.slug, doc.createdBy], [1, 'Pump Cart', 'pump-cart', 'bob']);
+  // A contractor's count is checked; the token asked for is the app's full one (it creates and invites).
+  assert.equal(posted(gh, /\/installation\/repositories/, 'GET').length, 1);
+  assert.equal(posted(gh, /access_tokens$/, 'POST')[0].init.body, undefined);
+});
+
+test('projects: someone on no roster is refused and nothing is created', async () => {
+  _forgetInstallation();
+  const gh = projectGithub();
+  const res = await handle(proj('ghu_eve', 'Pump Cart'), IENV, gh);
+  assert.equal(res.status, 403);
+  assert.equal((await res.json()).error, 'not_on_roster');
+  assert.equal(posted(gh, /\/user\/repos$/, 'POST').length, 0);
+});
+
+test('projects: Loom’s roster counts too, by its login field', async () => {
+  _forgetInstallation();
+  const res = await handle(proj('ghu_cat', 'Cat Things'), IENV, projectGithub());
+  assert.equal(res.status, 201);
+});
+
+test('projects: an existing project is a 409, and nobody is invited to it', async () => {
+  _forgetInstallation();
+  const gh = projectGithub({ exists: ['loom-project-pump-cart'] });
+  const res = await handle(proj('ghu_bob', 'pump  cart'), IENV, gh);
+  assert.equal(res.status, 409);
+  assert.equal(posted(gh, /\/collaborators\//, 'PUT').length, 0);
+  assert.equal(posted(gh, /\/user\/repos$/, 'POST').length, 0);
+});
+
+test('projects: GitHub’s 422 on create (a race) is a 409 too', async () => {
+  _forgetInstallation();
+  const res = await handle(proj('ghu_bob', 'Pump Cart'), IENV, projectGithub({ createStatus: 422 }));
+  assert.equal(res.status, 409);
+});
+
+test('projects: a contractor at the limit is refused; an FTE has none', async () => {
+  _forgetInstallation();
+  const repos = Array.from({ length: 3 }, (_, i) => ({ name: 'loom-project-p' + i, description: 'Loom project, created by @bob' }))
+    .concat([{ name: 'loom-project-q', description: 'Loom project, created by @ann' }]);
+  let gh = projectGithub({ repos });
+  let res = await handle(proj('ghu_bob', 'One More'), { ...IENV, PROJECT_LIMIT: '3' }, gh);
+  assert.equal(res.status, 429);
+  assert.equal(posted(gh, /\/user\/repos$/, 'POST').length, 0);
+  gh = projectGithub({ repos });
+  res = await handle(proj('ghu_ann', 'One More'), { ...IENV, PROJECT_LIMIT: '1' }, gh);
+  assert.equal(res.status, 201);
+  assert.equal(posted(gh, /\/installation\/repositories/, 'GET').length, 0);
+});
+
+test('projects: if project.json can’t be written, the new repo is taken away again', async () => {
+  _forgetInstallation();
+  const gh = projectGithub({ putStatus: 409 });
+  const res = await handle(proj('ghu_bob', 'Pump Cart'), IENV, gh);
+  assert.equal(res.status, 502);
+  assert.equal(posted(gh, /\/repos\/acme\/loom-project-pump-cart$/, 'DELETE').length, 1);
+  assert.equal(posted(gh, /\/collaborators\//, 'PUT').length, 0);
+});
+
+test('projects: if the caller can’t be invited, the new repo is taken away again', async () => {
+  _forgetInstallation();
+  const gh = projectGithub({ collab: { bob: 403 } });
+  const res = await handle(proj('ghu_bob', 'Pump Cart'), IENV, gh);
+  assert.equal(res.status, 502);
+  assert.equal(posted(gh, /\/repos\/acme\/loom-project-pump-cart$/, 'DELETE').length, 1);
+});
+
+test('projects: an FTE’s failed invitation is only reported', async () => {
+  _forgetInstallation();
+  const gh = projectGithub({ collab: { ann: 403 } });
+  const res = await handle(proj('ghu_bob', 'Pump Cart'), IENV, gh);
+  assert.equal(res.status, 201);
+  const out = await res.json();
+  assert.deepEqual([out.invited, out.notInvited], [['bob'], ['ann']]);
+  assert.equal(posted(gh, /\/repos\/acme\/loom-project-pump-cart$/, 'DELETE').length, 0);
+});
+
+test('projects: a user account’s invitations send no permission; an organization’s say push', async () => {
+  _forgetInstallation();
+  let gh = projectGithub();
+  await handle(proj('ghu_bob', 'Pump Cart'), IENV, gh);
+  assert.deepEqual(JSON.parse(posted(gh, /\/collaborators\/bob$/, 'PUT')[0].init.body), {});
+  _forgetInstallation();
+  gh = projectGithub({ org: true });
+  const res = await handle(proj('ghu_ann', 'Org Thing'), IENV, gh);
+  assert.equal(res.status, 201);
+  assert.equal(posted(gh, /\/orgs\/acme\/repos$/, 'POST').length, 1);
+  assert.deepEqual(JSON.parse(posted(gh, /\/collaborators\/ann$/, 'PUT')[0].init.body), { permission: 'push' });
+});
+
+test('projects: bad names, a bad token, and no app settings', async () => {
+  _forgetInstallation();
+  for (const name of ['', '   ', '!!!', 'x'.repeat(81), 'bell\u0007here', 42]) {
+    assert.equal((await handle(proj('ghu_bob', name), IENV, projectGithub())).status, 400, JSON.stringify(name));
+  }
+  assert.equal((await handle(proj('ghp_classic', 'Pump Cart'), IENV, projectGithub())).status, 401);
+  assert.equal((await handle(proj('ghu_bob', 'Pump Cart'), ENV, github(null))).status, 501);
+});
+
+test('projects: the owner may create one and isn’t invited to their own repo', async () => {
+  _forgetInstallation();
+  const gh = projectGithub();
+  const res = await handle(proj('ghu_acme', 'Owner Made'), IENV, gh);
+  assert.equal(res.status, 201);
+  assert.deepEqual((await res.json()).invited, ['ann']);
+});
+
 test('invitations: a PKCS#8 key works too, and the key never appears in an answer', async () => {
   _forgetInstallation();
   const pkcs8 = KEYS.privateKey.export({ type: 'pkcs8', format: 'pem' });
