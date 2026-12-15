@@ -412,6 +412,128 @@ test('projects: the owner may create one and isn’t invited to their own repo',
   assert.deepEqual((await res.json()).invited, ['ann']);
 });
 
+// ── /project-people ──
+// One project, loom-project-pump-cart, made by bob: acme (the owner), bob, and ann on it, cat invited.
+function peopleGithub(opts = {}) {
+  const st = { members: ['acme', 'bob', 'ann'], invites: [{ id: 9, login: 'cat' }], nextId: 10 };
+  const base = projectGithub(opts);
+  const gh = github((url, init) => {
+    const p = url.replace('https://api.github.com', ''), m = init.method || 'GET';
+    const P = '/repos/acme/loom-project-pump-cart';
+    if (init.headers.Authorization === 'Bearer ghs_all' && p.startsWith('/repos/acme/loom-project-')) {
+      if (!p.startsWith(P + '/') ) return json(404, {});
+      if (p === P + '/contents/project.json') return new Response(JSON.stringify({ schema: 1, name: 'Pump Cart', slug: 'pump-cart', createdBy: 'bob' }), { status: 200 });
+      if (p.startsWith(P + '/collaborators?')) return json(200, st.members.map((l) => ({ login: l })));
+      if (p.startsWith(P + '/invitations?')) return json(200, st.invites.map((v) => ({ id: v.id, invitee: { login: v.login } })));
+      const c = p.match(/\/collaborators\/([\w-]+)$/);
+      if (c && m === 'PUT') {
+        if (c[1] === 'nobody') return json(404, {});
+        if (st.members.includes(c[1])) return new Response(null, { status: 204 });
+        st.invites.push({ id: st.nextId++, login: c[1] }); return new Response(null, { status: 201 });
+      }
+      if (c && m === 'DELETE') { st.members = st.members.filter((x) => x !== c[1]); return new Response(null, { status: 204 }); }
+      const i = p.match(/\/invitations\/(\d+)$/);
+      if (i && m === 'DELETE') { st.invites = st.invites.filter((v) => v.id !== Number(i[1])); return new Response(null, { status: 204 }); }
+      return json(404, {});
+    }
+    return base(url, init);
+  });
+  gh.st = st;
+  return gh;
+}
+const ppl = (token, action, login, project) => req('/project-people', { access_token: token, project: project || 'pump-cart', action, login });
+
+test('project-people: anyone on it lists its people, with pending invitations, FTEs, and the creator marked', async () => {
+  _forgetInstallation();
+  const res = await handle(ppl('ghu_bob', 'list'), IENV, peopleGithub());
+  assert.equal(res.status, 200);
+  const out = await res.json();
+  assert.deepEqual(out.people, [
+    { login: 'acme', state: 'member', fte: true, creator: false },
+    { login: 'bob', state: 'member', fte: false, creator: true },
+    { login: 'ann', state: 'member', fte: true, creator: false },
+    { login: 'cat', state: 'invited', fte: false, creator: false },
+  ]);
+  assert.equal(out.canManage, true);
+  assert.equal(out.project.name, 'Pump Cart');
+});
+
+test('project-people: someone not on it can’t list it; an FTE can, and manage it', async () => {
+  _forgetInstallation();
+  const gh = peopleGithub();
+  gh.st.members = ['acme', 'bob'];
+  assert.equal((await handle(ppl('ghu_cat', 'list'), IENV, gh)).status, 403);
+  const res = await handle(ppl('ghu_ann', 'list'), IENV, gh);
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).canManage, true);
+});
+
+test('project-people: the creator adds and removes people; removing cancels a pending invitation', async () => {
+  _forgetInstallation();
+  const gh = peopleGithub();
+  let res = await handle(ppl('ghu_bob', 'add', '@Eve'), IENV, gh);
+  assert.equal(res.status, 200);
+  assert.ok((await res.json()).people.some((p) => p.login === 'eve' && p.state === 'invited'));
+  const put = posted(gh, /\/collaborators\/eve$/, 'PUT')[0];
+  assert.equal(put.init.body, '{}');   // a user account's repo takes no permission
+  res = await handle(ppl('ghu_bob', 'remove', 'cat'), IENV, gh);
+  assert.equal(res.status, 200);
+  assert.deepEqual(gh.st.invites.map((v) => v.login), ['eve']);
+  assert.equal(posted(gh, /\/collaborators\/cat$/, 'DELETE').length, 0, 'not a collaborator yet: only the invitation goes');
+});
+
+test('project-people: an FTE removes a member', async () => {
+  _forgetInstallation();
+  const gh = peopleGithub();
+  const res = await handle(ppl('ghu_ann', 'remove', 'bob'), IENV, gh);
+  assert.equal(res.status, 200);
+  assert.deepEqual(gh.st.members, ['acme', 'ann']);
+});
+
+test('project-people: a creator taken off by staff can’t invite themselves back', async () => {
+  _forgetInstallation();
+  const gh = peopleGithub();
+  assert.equal((await handle(ppl('ghu_ann', 'remove', 'bob'), IENV, gh)).status, 200);
+  for (const action of ['list', 'add']) {
+    const res = await handle(ppl('ghu_bob', action, 'bob'), IENV, gh);
+    assert.equal(res.status, 403, action);
+  }
+  assert.equal(posted(gh, /\/collaborators\/bob$/, 'PUT').length, 0);
+});
+
+test('project-people: a member who isn’t an FTE or the creator can only look', async () => {
+  _forgetInstallation();
+  const gh = peopleGithub();
+  gh.st.members.push('eve');
+  assert.equal((await handle(ppl('ghu_eve', 'list'), IENV, gh)).status, 200);
+  const res = await handle(ppl('ghu_eve', 'add', 'dan'), IENV, gh);
+  assert.equal(res.status, 403);
+  assert.equal((await res.json()).error, 'not_allowed');
+  assert.equal(posted(gh, /\/collaborators\/dan$/, 'PUT').length, 0);
+});
+
+test('project-people: never the owner; a creator who isn’t staff can’t take staff off', async () => {
+  _forgetInstallation();
+  const gh = peopleGithub();
+  let res = await handle(ppl('ghu_ann', 'remove', 'acme'), IENV, gh);
+  assert.deepEqual([res.status, (await res.json()).error], [403, 'owner']);
+  res = await handle(ppl('ghu_bob', 'remove', 'ann'), IENV, gh);
+  assert.deepEqual([res.status, (await res.json()).error], [403, 'not_allowed']);
+  assert.deepEqual(gh.st.members, ['acme', 'bob', 'ann']);
+});
+
+test('project-people: bad input, an unknown project or user, and a foreign token', async () => {
+  _forgetInstallation();
+  for (const body of [{ action: 'nuke' }, { action: 'list', project: '../etc' }, { action: 'list', project: 'Pump Cart' }, { action: 'add', login: 'bad name' }, { action: 'add', login: '-x' }]) {
+    const b = Object.assign({ access_token: 'ghu_bob', project: 'pump-cart' }, body);
+    assert.equal((await handle(req('/project-people', b), IENV, peopleGithub())).status, 400, JSON.stringify(body));
+  }
+  assert.equal((await handle(ppl('ghu_bob', 'list', '', 'other'), IENV, peopleGithub())).status, 404);
+  assert.equal((await handle(ppl('ghu_bob', 'add', 'nobody'), IENV, peopleGithub())).status, 404);
+  assert.equal((await handle(ppl('ghp_classic', 'list'), IENV, peopleGithub())).status, 401);
+  assert.equal((await handle(ppl('ghu_bob', 'list'), ENV, github(null))).status, 501);
+});
+
 test('invitations: a PKCS#8 key works too, and the key never appears in an answer', async () => {
   _forgetInstallation();
   const pkcs8 = KEYS.privateKey.export({ type: 'pkcs8', format: 'pem' });

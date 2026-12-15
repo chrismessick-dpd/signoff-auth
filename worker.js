@@ -324,6 +324,29 @@ function b64Utf8(text) {
   for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
   return btoa(s);
 }
+// The suite's rosters (PROJECT_ROSTERS), read as the app: whether `login` is on one, whether they're an
+// FTE, and every FTE. The owner counts as both. { known, fte, ftes } or { error }.
+async function rosters(env, call, auth, login) {
+  const owner = String(env.INVITE_OWNER).toLowerCase();
+  const ftes = new Set();
+  let known = login === owner, fte = login === owner;
+  for (const path of list(env.PROJECT_ROSTERS || DEFAULT_ROSTERS)) {
+    const [r, ...rest] = path.split('/');
+    const res = await call('/repos/' + owner + '/' + r + '/contents/' + rest.join('/'), auth, null, 'application/vnd.github.raw+json');
+    if (res.status === 404) continue;
+    if (!res.ok) return { error: 'GitHub answered ' + res.status + ' reading ' + r + '.' };
+    let roster = null;
+    try { roster = JSON.parse(await res.text()); } catch (e) { roster = null; }
+    Object.entries((roster && roster.users) || {}).forEach(([k, u]) => {
+      if (!u || u.deleted) return;
+      const who = String(u.login || k).toLowerCase();
+      if (who === login) known = true;
+      if (u.role === 'fte') { ftes.add(who); if (who === login) fte = true; }
+    });
+  }
+  return { known, fte, ftes };
+}
+
 // A created-by mark in the repo's description, so counting a person's projects is one repo listing.
 const madeBy = (login) => 'Loom project, created by @' + login;
 
@@ -354,22 +377,9 @@ async function createProject(env, accessToken, rawName, origin, fetchImpl) {
     const inst = await installation(env, call, null), auth = 'Bearer ' + inst.token;
 
     // 1. Only someone on a roster may create a project; FTEs come from the same files.
-    const ftes = new Set();
-    let known = login === owner, fte = login === owner;
-    for (const path of list(env.PROJECT_ROSTERS || DEFAULT_ROSTERS)) {
-      const [r, ...rest] = path.split('/');
-      const res = await call('/repos/' + owner + '/' + r + '/contents/' + rest.join('/'), auth, null, 'application/vnd.github.raw+json');
-      if (res.status === 404) continue;
-      if (!res.ok) return fail(502, 'github_error', 'GitHub answered ' + res.status + ' reading ' + r + '.', origin);
-      let roster = null;
-      try { roster = JSON.parse(await res.text()); } catch (e) { roster = null; }
-      Object.entries((roster && roster.users) || {}).forEach(([k, u]) => {
-        if (!u || u.deleted) return;
-        const who = String(u.login || k).toLowerCase();
-        if (who === login) known = true;
-        if (u.role === 'fte') { ftes.add(who); if (who === login) fte = true; }
-      });
-    }
+    const ros = await rosters(env, call, auth, login);
+    if (ros.error) return fail(502, 'github_error', ros.error, origin);
+    const { known, fte, ftes } = ros;
     if (!known) return fail(403, 'not_on_roster', 'Ask someone at Dovetail to add you in People & access before you create a project.', origin);
 
     // 2. A project that exists already is a conflict, never a way in.
@@ -436,6 +446,99 @@ async function createProject(env, accessToken, rawName, origin, fetchImpl) {
   }
 }
 
+// ── /project-people ───────────────────────────────────────────────────────────────────────────────
+// Who is on a Loom customer project, and changing it (Chris, 2026-12-15: any FTE and the project's creator
+// may add or remove people; Loom's tab in People & access). Only the owner can change collaborators on a
+// personal account's repo, so the app does it. { access_token, project: <slug>, action: 'list' | 'add' |
+// 'remove', login }.
+// - list: anyone on the project (a collaborator) sees its people and pending invitations.
+// - add: an FTE or the creator invites a GitHub user (write access).
+// - remove: an FTE or the creator takes someone off (their access and any pending invitation). Never the
+//   owner, and a creator who isn't an FTE can't take an FTE off.
+const LOGIN_RE = /^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){0,38}$/;
+
+async function projectPeople(env, accessToken, data, origin, fetchImpl) {
+  let calls = 0;
+  async function call(url, auth, init, accept) {
+    if (calls >= MAX_CALLS) { const e = new Error('budget'); e.budget = true; throw e; }
+    calls++;
+    const headers = ghHeaders(auth);
+    if (accept) headers.Accept = accept;
+    return fetchImpl(GITHUB_API + url, Object.assign({}, init || {}, { headers }));
+  }
+  const action = data.action;
+  if (!['list', 'add', 'remove'].includes(action)) return fail(400, 'bad_request', 'action must be list, add, or remove.', origin);
+  const slug = typeof data.project === 'string' ? data.project : '';
+  if (!slug || projectSlug(slug) !== slug) return fail(400, 'bad_request', 'project must be a project’s slug.', origin);
+  const who = typeof data.login === 'string' ? data.login.trim().replace(/^@/, '').toLowerCase() : '';
+  if (action !== 'list' && !LOGIN_RE.test(who)) return fail(400, 'bad_request', 'login must be a GitHub username.', origin);
+  const owner = String(env.INVITE_OWNER).toLowerCase(), full = owner + '/' + PROJECT_PREFIX + slug;
+  try {
+    const login = await whoIs(env, call, accessToken, origin);
+    if (typeof login !== 'string') return login;
+    const inst = await installation(env, call, null), auth = 'Bearer ' + inst.token;
+
+    // The project: it exists, and who made it.
+    const pj = await call('/repos/' + full + '/contents/project.json', auth, null, 'application/vnd.github.raw+json');
+    if (pj.status === 404) return fail(404, 'no_project', 'There is no such project.', origin);
+    if (!pj.ok) return fail(502, 'github_error', 'GitHub answered ' + pj.status + ' reading the project.', origin);
+    let doc = null;
+    try { doc = JSON.parse(await pj.text()); } catch (e) { doc = null; }
+    const createdBy = String((doc && doc.createdBy) || '').toLowerCase();
+
+    const ros = await rosters(env, call, auth, login);
+    if (ros.error) return fail(502, 'github_error', ros.error, origin);
+    // Who is on it now: collaborators and pending invitations.
+    async function people() {
+      const c = await call('/repos/' + full + '/collaborators?per_page=100&affiliation=direct', auth);
+      if (!c.ok) { const e = new Error('GitHub answered ' + c.status + ' listing the project’s people.'); e.gh = true; throw e; }
+      const i = await call('/repos/' + full + '/invitations?per_page=100', auth);
+      if (!i.ok) { const e = new Error('GitHub answered ' + i.status + ' listing invitations.'); e.gh = true; throw e; }
+      const members = ((await c.json()) || []).map((u) => String(u.login).toLowerCase());
+      const invites = ((await i.json()) || []).filter((v) => v && v.invitee && !v.expired)
+        .map((v) => ({ id: v.id, login: String(v.invitee.login).toLowerCase() }));
+      return { members, invites };
+    }
+    const now = await people();
+    const onIt = login === owner || now.members.includes(login);
+    // The creator manages only while still on it (taken off by staff, they can't invite themselves back)
+    // and still on a roster.
+    const manage = ros.fte || (!!createdBy && login === createdBy && onIt && ros.known);
+    if (!onIt && !manage) return fail(403, 'not_member', 'You aren’t on this project.', origin);
+
+    if (action !== 'list') {
+      if (!manage) return fail(403, 'not_allowed', 'Only Dovetail staff and the person who made this project can change who is on it.', origin);
+      if (who === owner) return fail(403, 'owner', 'The account that owns the projects is always on them.', origin);
+      if (action === 'add') {
+        const r = await call('/repos/' + full + '/collaborators/' + encodeURIComponent(who), auth,
+          { method: 'PUT', body: JSON.stringify(inst.kind === 'org' ? { permission: 'push' } : {}) });
+        if (r.status === 404 || r.status === 422) return fail(404, 'no_user', 'GitHub has no user ' + who + '.', origin);
+        if (r.status !== 201 && r.status !== 204) return fail(502, 'github_error', 'GitHub answered ' + r.status + ' inviting ' + who + '.', origin);
+      } else {
+        if (!ros.fte && ros.ftes.has(who)) return fail(403, 'not_allowed', 'Only Dovetail staff can take staff off a project.', origin);
+        if (now.members.includes(who)) {
+          const r = await call('/repos/' + full + '/collaborators/' + encodeURIComponent(who), auth, { method: 'DELETE' });
+          if (r.status !== 204 && r.status !== 404) return fail(502, 'github_error', 'GitHub answered ' + r.status + ' removing ' + who + '.', origin);
+        }
+        for (const v of now.invites.filter((x) => x.login === who)) {
+          const r = await call('/repos/' + full + '/invitations/' + v.id, auth, { method: 'DELETE' });
+          if (r.status !== 204 && r.status !== 404) return fail(502, 'github_error', 'GitHub answered ' + r.status + ' cancelling ' + who + '’s invitation.', origin);
+        }
+      }
+    }
+    const after = action === 'list' ? now : await people();
+    const out = after.members.map((l) => ({ login: l, state: 'member' }))
+      .concat(after.invites.filter((v) => !after.members.includes(v.login)).map((v) => ({ login: v.login, state: 'invited' })));
+    if (!out.some((p) => p.login === owner)) out.unshift({ login: owner, state: 'member' });
+    out.forEach((p) => { p.fte = p.login === owner || ros.ftes.has(p.login); p.creator = p.login === createdBy; });
+    return reply(200, { login, project: { slug, repo: full, name: String((doc && doc.name) || slug), createdBy }, canManage: manage, staff: ros.fte, people: out }, origin);
+  } catch (e) {
+    if (e && e.budget) return fail(502, 'github_error', 'Too many calls to GitHub at once.', origin);
+    if (e && e.gh) return fail(502, 'github_error', e.message, origin);
+    return fail(502, 'github_unreachable', 'Could not reach GitHub. Try again.', origin);
+  }
+}
+
 export async function handle(request, env, fetchImpl) {
   fetchImpl = fetchImpl || fetch;
   if (!env.GITHUB_CLIENT_ID || !env.GITHUB_CLIENT_SECRET) {
@@ -449,7 +552,7 @@ export async function handle(request, env, fetchImpl) {
   if (!allowed) return fail(403, 'origin_not_allowed', 'This origin may not use signoff-auth.', null);
 
   const route = url.pathname.replace(/\/+$/, '');
-  if (!['/exchange', '/refresh', '/revoke', '/invitations', '/projects'].includes(route)) return fail(404, 'not_found', 'No such route.', origin);
+  if (!['/exchange', '/refresh', '/revoke', '/invitations', '/projects', '/project-people'].includes(route)) return fail(404, 'not_found', 'No such route.', origin);
   if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: corsHeaders(origin) });
   if (request.method !== 'POST') return fail(405, 'method_not_allowed', 'Use POST.', origin);
 
@@ -472,10 +575,11 @@ export async function handle(request, env, fetchImpl) {
   }
   const token = field(data, 'access_token');
   if (!token) return fail(400, 'bad_request', 'access_token is required.', origin);
-  if (route === '/invitations' || route === '/projects') {
+  if (route === '/invitations' || route === '/projects' || route === '/project-people') {
     if (!env.GITHUB_APP_ID || !env.GITHUB_APP_PRIVATE_KEY || !env.INVITE_OWNER) {
       return fail(501, 'not_configured', 'This Worker doesn’t act as the app (no app id, private key, or owner).', origin);
     }
+    if (route === '/project-people') return projectPeople(env, token, data, origin, fetchImpl);
     return route === '/projects' ? createProject(env, token, data.name, origin, fetchImpl) : invitations(env, token, origin, fetchImpl);
   }
   return revoke(env, token, origin, fetchImpl);

@@ -22,6 +22,7 @@ answer.
 | `/revoke` | `{access_token}` | `{revoked: true}`, also when GitHub no longer knows the token |
 | `/invitations` | `{access_token}` | `{login, invitations: [{id, repo, created_at}], partial}` |
 | `/projects` | `{access_token, name}` | 201 `{login, project: {name, slug, repo, createdAt, createdBy}, invited, notInvited}` |
+| `/project-people` | `{access_token, project, action, login}` | 200 `{login, project: {slug, repo, name, createdBy}, canManage, staff, people: [{login, state, fte, creator}]}` |
 
 `/invitations` (2026-11-12): a Sign in with GitHub token can accept an invitation to a private repo by
 its id, but GitHub leaves it out of that token's own list until it's accepted. So the Worker checks the token
@@ -56,6 +57,21 @@ The answer is 201 `{login, project: {name, slug, repo, createdAt, createdBy}, in
 are 1 to 80 characters with a letter or digit; the slug is lowercase letters, digits, and hyphens, at most
 60. Tried live on 2026-12-14 outside the Worker: the installation token created and deleted a throwaway
 repo on the personal account.
+
+`/project-people` (2026-12-15, Chris: control a Loom project's access from People & access; any FTE and the
+project's creator may change it): on a personal account's repo only the owner can add or remove collaborators, so
+the Worker does it as the app. `project` is the slug, `action` is `list`, `add`, or `remove`, and `login` the GitHub
+user to add or remove.
+1. The caller's token is checked as for `/invitations`; the project must exist (`project.json`; else 404
+   `no_project`), and the rosters are read as for `/projects`.
+2. Someone not on the project (a collaborator, or the owner) and not an FTE gets 403 `not_member`, even to list it.
+3. Only an FTE, or the project's creator while still on it and on a roster, may add or remove (else 403
+   `not_allowed`), so a creator taken off can't invite themselves back. Nobody removes the owner (403 `owner`), and
+   a creator who isn't an FTE can't remove an FTE.
+4. add invites the user (push; `permission` only for an organization's repos; 404 `no_user` when GitHub has no
+   such user). remove takes them off and cancels any pending invitation.
+5. The answer lists the people after the change: members and pending invitations, each marked `fte` (the owner
+   counts) and `creator`, with `canManage` and `staff` (the caller is an FTE).
 
 Errors are `{error, error_description}`:
 - 400: bad input, or GitHub refused the request (for example `bad_verification_code` or `bad_refresh_token`).
@@ -120,7 +136,8 @@ The tests use Node 18 or later and need no packages. They check the three routes
 input checks, GitHub errors and outages, and that the secret never comes back in an answer. The
 `/invitations` tests make a throwaway RSA key at run time and check the JWT's signature with it. The
 `/projects` tests run against a fake GitHub: rosters, the limit, an existing project, a failed first commit
-(the repo is taken away), and an organization owner.
+(the repo is taken away), and an organization owner. The `/project-people` tests cover who may list, add, and
+remove, the owner and staff protections, a creator taken off, and bad input.
 
 ## What it never does
 
