@@ -29,4 +29,5 @@ first. The plan is in `../signoff/docs/sign-in.md`. This repo is public.
 Deployed by Chris (dev and production, 2026-11-10). `/invitations` deployed by Chris on production with GITHUB_APP_ID, GITHUB_APP_PRIVATE_KEY, and INVITE_OWNER (2026-11-12).
 `/projects` pushed (`ed60678`) and deployed to production by Chris (2026-12-14); it needs no new settings.
 Deploying replaces the live `/invitations` code too (it now shares `whoIs` and `installation` with `/projects`;
-its tests pass unchanged). Not tried live: inviting as the app (the first real call sends real invitations).
+its tests pass unchanged). First live `/projects` call 2026-12-15 (Chris, from Loom): the repo, `project.json`, and
+the FTEs' invitations as the app all worked.
